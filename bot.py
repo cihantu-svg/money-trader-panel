@@ -1,5 +1,9 @@
-import os, time, csv, requests
+import os, time, csv, statistics, requests
 from datetime import datetime, timezone
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:
+    ZoneInfo = None
 
 TOKEN = os.getenv("TELEGRAM_TOKEN")
 CHAT = os.getenv("TELEGRAM_CHAT_ID")
@@ -27,7 +31,13 @@ RSI_AL = 60             # AL icin RSI alt siniri (MACD de pozitif olmali)
 RSI_SAT = 40            # sadece Pine'in "sinyaller arasi 5 mum" zinciri icin
 SINYAL_ARASI = 5        # Pine: iki kirilim sinyali arasi en az 5 mum
 
+# Gunluk rapor
+RAPOR_SAATI = 20        # her aksam bu saatte (asagidaki saat diliminde) detayli analiz CSV'si gelsin
+RAPOR_TZ = "Europe/London"
+HEDEFLER = [1.0, 3.0, 5.0]   # raporda "stopa once hedefe degdi mi" kontrolu (%)
+
 DOSYA = "sinyaller_kirilim_sma.csv"
+RAPOR_DURUM = "son_rapor.txt"   # raporun bugun gonderilip gonderilmedigini hatirlar
 ALANLAR = ["zaman", "tarih", "sembol", "fiyat", "mum_acilis", "mum_boy", "seviye", "sma",
            "sma_mesafe", "hacim_x", "rsi", "alici_payi", "stop", "teyit",
            "en_yuksek_24s", "en_dusuk_24s", "sonuc_24s", "stop_vurdu", "durum"]
@@ -267,6 +277,140 @@ def sonuc_kontrol():
         csv_yaz()
 
 
+# ---------- gunluk detayli analiz raporu ----------
+def simdi_yerel():
+    try:
+        return datetime.now(ZoneInfo(RAPOR_TZ))
+    except Exception:
+        return datetime.now(timezone.utc)
+
+
+def telegram_dosya(yol):
+    try:
+        with open(yol, "rb") as f:
+            oturum.post(f"https://api.telegram.org/bot{TOKEN}/sendDocument",
+                        data={"chat_id": CHAT}, files={"document": f}, timeout=30)
+    except Exception as e:
+        print("dosya hata:", e)
+
+
+def sinyal_analiz(r):
+    """Sinyalden simdiye kadar: nereye gitti, nereden dondu."""
+    ks = get("/fapi/v1/klines", symbol=r["sembol"], interval="15m",
+             startTime=r["mum_acilis"], limit=96)
+    if not ks:
+        return None
+    f0 = r["fiyat"]
+    sinyal_ms = r["zaman"] * 1000
+    # Sinyal mumunun ici bilinmiyor (zirve sinyalden once olmus olabilir): ilk mum sadece KAPANISIYLA sayilir.
+    noktalar = [(max(0, (int(ks[0][0]) - sinyal_ms) / 60000), float(ks[0][4]), float(ks[0][4]))]
+    for x in ks[1:]:
+        noktalar.append(((int(x[0]) - sinyal_ms) / 60000, float(x[2]), float(x[3])))   # (dk, high, low)
+    zirve = max(noktalar, key=lambda n: n[1])
+    dip = min(noktalar, key=lambda n: n[2])
+    simdi_f = float(ks[-1][4])
+    yuzde = lambda x: (x / f0 - 1) * 100
+
+    # zirveden sonra en fazla ne kadar geri verdi
+    zirve_i = noktalar.index(zirve)
+    sonrasi = [n[2] for n in noktalar[zirve_i:]]
+    geri_max = (min(sonrasi) / zirve[1] - 1) * 100 if sonrasi else 0.0
+
+    # mum dibi stopu ve hedefler (ayni mumda ikisi birden olursa stop sayilir)
+    stop_dk = next((n[0] for n in noktalar[1:] if n[2] <= r["stop"]), None)
+    sonuc = {
+        "zirve_fiyat": zirve[1], "zirve_%": yuzde(zirve[1]), "zirve_dk": int(zirve[0]),
+        "dip_fiyat": dip[2], "dip_%": yuzde(dip[2]), "dip_dk": int(dip[0]),
+        "simdi_fiyat": simdi_f, "simdi_%": yuzde(simdi_f),
+        "zirveden_geri_%": (simdi_f / zirve[1] - 1) * 100, "zirve_sonrasi_max_dusus_%": geri_max,
+        "stop_vurdu": "EVET" if stop_dk is not None else "HAYIR",
+        "stop_dk": int(stop_dk) if stop_dk is not None else "",
+    }
+    for hd in HEDEFLER:
+        hedef = f0 * (1 + hd / 100)
+        ilk = None
+        for n in noktalar:
+            if n[0] > 0 and n[2] <= r["stop"]:
+                ilk = ("STOP", n[0]); break
+            if n[1] >= hedef:
+                ilk = ("HEDEF", n[0]); break
+        sonuc[f"+{hd:g}%"] = ilk[0] if ilk else "YOK"
+        sonuc[f"+{hd:g}%_dk"] = int(ilk[1]) if ilk else ""
+    return sonuc
+
+
+def gunluk_rapor():
+    simdi = time.time()
+    son24 = [r for r in kayitlar if simdi - r["zaman"] < 86400]
+    tarih = simdi_yerel().strftime("%Y-%m-%d")
+    if not son24:
+        telegram(f"📅 Günlük rapor ({tarih} {RAPOR_SAATI}:00): son 24 saatte sinyal yok.")
+        return
+    satirlar = []
+    for r in son24:
+        try:
+            a = sinyal_analiz(r)
+        except Exception as e:
+            print("analiz hata", r["sembol"], e)
+            continue
+        if a is None:
+            continue
+        satir = {"sembol": r["sembol"], "sinyal_saati_UTC": r["tarih"], "giris": r["fiyat"],
+                 "mum_boy_%": r["mum_boy"], "sma_mesafe_%": r["sma_mesafe"], "hacim_x": r["hacim_x"],
+                 "rsi": r["rsi"], "alici_payi_%": r["alici_payi"], "kapanis_teyit": r["teyit"] or "bekliyor",
+                 "stop(mum dibi)": r["stop"]}
+        for k, v in a.items():
+            satir[k] = round(v, 2) if isinstance(v, float) and k.endswith("%") else v
+        satirlar.append(satir)
+        time.sleep(0.1)
+    if not satirlar:
+        telegram("📅 Günlük rapor: veri alınamadı.")
+        return
+
+    yol = f"rapor_{tarih}.csv"
+    with open(yol, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=list(satirlar[0].keys()))
+        w.writeheader()
+        w.writerows(satirlar)
+
+    n = len(satirlar)
+    zirveler = [x["zirve_%"] for x in satirlar]
+    dipler = [x["dip_%"] for x in satirlar]
+    simdiler = [x["simdi_%"] for x in satirlar]
+    teyit_ok = sum(1 for x in satirlar if x["kapanis_teyit"] == "EVET")
+    teyit_no = sum(1 for x in satirlar if x["kapanis_teyit"] == "HAYIR")
+    stop_n = sum(1 for x in satirlar if x["stop_vurdu"] == "EVET")
+    en_iyi = max(satirlar, key=lambda x: x["simdi_%"])
+    en_kotu = min(satirlar, key=lambda x: x["simdi_%"])
+    hedef_satir = " | ".join(
+        f"+{hd:g}%: {sum(1 for x in satirlar if x[f'+{hd:g}%'] == 'HEDEF')} hedef / "
+        f"{sum(1 for x in satirlar if x[f'+{hd:g}%'] == 'STOP')} stop" for hd in HEDEFLER)
+    mesaj = (f"📅 Günlük rapor ({tarih} {RAPOR_SAATI}:00) — son 24 saat, {n} sinyal\n\n"
+             f"Kapanış teyidi: {teyit_ok} tuttu / {teyit_no} döndü\n"
+             f"Zirve (ort/medyan): %{statistics.mean(zirveler):.1f} / %{statistics.median(zirveler):.1f}\n"
+             f"Dip (ort/medyan): %{statistics.mean(dipler):.1f} / %{statistics.median(dipler):.1f}\n"
+             f"Şu an (ort/medyan): %{statistics.mean(simdiler):.1f} / %{statistics.median(simdiler):.1f}\n"
+             f"Mum dibi stopu vuran: {stop_n}/{n}\n"
+             f"Stopa önce hedefe değen → {hedef_satir}\n"
+             f"En iyi: {en_iyi['sembol']} %{en_iyi['simdi_%']:+.1f} | "
+             f"En kötü: {en_kotu['sembol']} %{en_kotu['simdi_%']:+.1f}\n"
+             f"Detaylı dosya aşağıda.")
+    telegram(mesaj)
+    telegram_dosya(yol)
+
+
+def rapor_kontrol():
+    yerel = simdi_yerel()
+    bugun = yerel.strftime("%Y-%m-%d")
+    if yerel.hour < RAPOR_SAATI:
+        return
+    if os.path.exists(RAPOR_DURUM) and open(RAPOR_DURUM).read().strip() == bugun:
+        return
+    with open(RAPOR_DURUM, "w") as f:      # once yaz: hata olsa bile ayni gun tekrar tekrar denemesin
+        f.write(bugun)
+    gunluk_rapor()
+
+
 # ---------- tarama ----------
 def tara():
     tickerlar = [t for t in get("/fapi/v1/ticker/24hr")
@@ -296,6 +440,7 @@ if __name__ == "__main__":
                 tara()
             teyit_kontrol()
             sonuc_kontrol()
+            rapor_kontrol()
         except Exception as e:
             print("hata:", e)
         time.sleep(5)
