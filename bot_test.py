@@ -1,5 +1,5 @@
 import os, time
-import kirilim_sma_tarama_botu as b
+import bot as b
 
 print("=== 1) TELEGRAM ===")
 print("TELEGRAM_TOKEN var mi:", bool(b.TOKEN), "| TELEGRAM_CHAT_ID var mi:", bool(b.CHAT))
