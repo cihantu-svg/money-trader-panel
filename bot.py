@@ -21,7 +21,7 @@ RSI_LEN = 14
 RSI_AL = 60            # AL için RSI alt sınırı
 RSI_SAT = 40           # SAT için RSI üst sınırı
 
-# --- 4H beyaz trend kırılımı (sadece CSV log) ---
+# --- 4H beyaz trend kırılımı (Telegram sinyali + CSV log) ---
 TREND_MUM_YUZDE = 7    # 15m mum boyu (open -> close, %)
 TREND_PIVOT = 5        # 4H pivot uzunluğu (indikatördeki minorLen)
 
@@ -138,7 +138,7 @@ def kirilim_hesapla(s):
         "mum_al": mum_al, "mum_sat": mum_sat,
         "hacim_x": v[-1] / vol_sma if vol_sma else 0, "rsi": rsi_v}
 
-# ---------- 4H beyaz trend kırılımı (sadece CSV log) ----------
+# ---------- 4H beyaz trend kırılımı ----------
 def beyaz_cizgi(s):
     """4H'ta son 2 pivot tepeden geçen alçalan çizgi: (p1, t1, egim) ya da None"""
     k = get("/fapi/v1/klines", symbol=s, interval="4h", limit=300)[:-1]
@@ -155,7 +155,7 @@ def beyaz_cizgi(s):
     return p1, t1, (p2 - p1) / (t2 - t1)
 
 def trend_kontrol(s):
-    """15m'de %7+ yeşil mum varsa 4H beyaz çizgi kırıldı mı? Yoksa None."""
+    """15m'de %7+ yeşil mum varsa 4H beyaz çizgi kırıldı mı? (yuzde, cizgi) ya da None"""
     k = get("/fapi/v1/klines", symbol=s, interval="15m", limit=3)[:-1]
     o, c, c_once = float(k[-1][1]), float(k[-1][4]), float(k[-2][4])
     yuzde = (c - o) / o * 100
@@ -167,22 +167,27 @@ def trend_kontrol(s):
     p1, t1, egim = cz
     cizgi = p1 + egim * (k[-1][6] - t1)  # çizginin mum kapanışındaki değeri
     if c > cizgi and c_once <= cizgi:
-        return yuzde
+        return yuzde, cizgi
     return None
 
-def trend_logla(s, t, fiyat, mum_yuzde):
+def trend_sinyal(s, t, fiyat, yuzde, cizgi):
     simdi = time.time()
     son[f"{s}|TREND_KIRILIM_AL"] = simdi
     kayitlar.append({
         "zaman": simdi,
         "tarih": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"),
         "tip": "TREND_KIRILIM_AL", "sembol": s, "fiyat": fiyat,
-        "mum_yuzde": f"{mum_yuzde:.2f}", "hacim_x": "", "rsi": "",
+        "mum_yuzde": f"{yuzde:.2f}", "hacim_x": "", "rsi": "",
         "hacim_24s": f"{float(t['quoteVolume']):.0f}",
         "degisim_24s": t["priceChangePercent"],
         "en_yuksek_24s": "", "en_dusuk_24s": "", "sonuc_24s": "",
         "durum": "LOG"})                 # LOG -> 24s sonuç takibi atlar
-    csv_yaz()                            # Telegram mesajı YOK
+    csv_yaz()
+    telegram(f"📈 4H TREND KIRILIMI {s}\n"
+             f"15m mum: +%{yuzde:.1f}\n"
+             f"Fiyat: {fiyat}\n"
+             f"4H beyaz çizgi: {cizgi:.6g}\n"
+             f"24s hacim: {float(t['quoteVolume'])/1e6:.1f}M | 24s değişim: %{t['priceChangePercent']}")
 
 # ---------- sinyal kaydı ----------
 def sinyal_ekle(tip, s, t, fiyat, mum_yuzde, d):
@@ -251,6 +256,8 @@ def gunluk_rapor():
         metin += (f"\n{tip}\nSon 24s sinyal: {len(son24)}\n"
                   f"Sonuçlanan: {len(bitenler)} | Başarılı: {basarili} | Oran: %{oran:.0f}\n"
                   f"Ort. lehine max hareket: %{ort:.2f}\n")
+    trend24 = [r for r in kayitlar if r["tip"] == "TREND_KIRILIM_AL" and simdi - r["zaman"] < 86400]
+    metin += f"\nTREND_KIRILIM_AL\nSon 24s sinyal: {len(trend24)}\n"
     telegram(metin)
     if kayitlar:
         csv_yaz()
@@ -264,11 +271,11 @@ def tara():
     print(f"{len(tickerlar)} coin taranıyor")
     for t in tickerlar:
         s = t["symbol"]
-        # 4H trend kırılımı -> sadece CSV log (ana koddan bağımsız blok)
+        # 4H trend kırılımı (ayrı blok, ana kodu etkilemez)
         try:
-            yuzde = trend_kontrol(s)
-            if yuzde and time.time() - son.get(f"{s}|TREND_KIRILIM_AL", 0) >= COOLDOWN:
-                trend_logla(s, t, float(t["lastPrice"]), yuzde)
+            tr = trend_kontrol(s)
+            if tr and time.time() - son.get(f"{s}|TREND_KIRILIM_AL", 0) >= COOLDOWN:
+                trend_sinyal(s, t, float(t["lastPrice"]), tr[0], tr[1])
         except Exception as e:
             print("trend", s, e)
         # ana kod (değişmedi)
