@@ -1,4 +1,4 @@
-cat > test_duk.py << 'EOF'
+cat > test.py << 'EOF'
 import sys, time, csv, requests
 from datetime import datetime, timezone
 
@@ -150,4 +150,4 @@ with open("test_duk_sinyaller.csv", "w", newline="", encoding="utf-8") as f:
 print(f"\n{n} sinyal -> test_duk_sinyaller.csv")
 EOF
 
-python3 test_duk.py
+python3 test.py
