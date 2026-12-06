@@ -1,4 +1,3 @@
-cat > test.py << 'EOF'
 import sys, time, csv, requests
 from datetime import datetime, timezone
 
