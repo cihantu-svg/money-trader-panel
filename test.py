@@ -148,6 +148,4 @@ with open("test_duk_sinyaller.csv", "w", newline="", encoding="utf-8") as f:
         w.writerow([a["tarih"], a["s"], a["giris"], f"{a['pct']:.2f}", f"{a['vx']:.1f}", f"{a['rsi']:.0f}",
                     f"{a['tepe']:.6g}", f"{a['sonuc']:.2f}", f"{a['yuksek']:.2f}", f"{a['dusuk']:.2f}", a["tpsl"]])
 print(f"\n{n} sinyal -> test_duk_sinyaller.csv")
-EOF
 
-python3 test.py
