@@ -7,7 +7,7 @@ CHAT = os.getenv("TELEGRAM_CHAT_ID")
 BASE = "https://fapi.binance.com"
 TZ = ZoneInfo("Europe/London")
 
-TARAMA_ARALIK = 180     # 3 dakika
+TARAMA_ARALIK = 120     # 2 dakika
 MIN_HACIM = 1_000_000   # 24s USDT hacim
 COOLDOWN = 3600         # aynı coin, aynı yön tekrar sinyal bekleme (1 saat)
 RAPOR_SAATI = 20        # Londra saati
