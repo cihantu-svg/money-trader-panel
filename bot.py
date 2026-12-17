@@ -12,10 +12,12 @@ MIN_HACIM = 1_000_000   # 24s USDT hacim
 COOLDOWN = 3600         # aynı coin, aynı yön tekrar sinyal bekleme (1 saat)
 RAPOR_SAATI = 20        # Londra saati
 ZAMAN_DILIMI = "15m"
+TAKIP_SURE = 24 * 3600  # sinyal sonrası takip süresi
 
 MUM_YUZDE = 7           # açık mum boyu: AL için open->high, SAT için open->low %
 SMA_LEN = 100
 SMA_YAKIN = 2.0         # SMA100'e en fazla %2 uzaklık (veya mum SMA'ya değmiş olmalı)
+TREND_MUM = 10          # 4H SMA eğimi için kaç 4H mum geriye bakılır
 
 BO_LEN = 20
 BO_TAMPON = 0.5
@@ -25,7 +27,9 @@ RSI_AL = 60
 RSI_SAT = 40
 
 DOSYA = "sinyaller.csv"
-ALANLAR = ["zaman", "tarih", "tip", "sembol", "fiyat"]
+ALANLAR = ["zaman", "tarih", "tip", "sembol", "fiyat", "mum_yuzde", "hacim_x", "hacim24_m",
+           "rsi", "sma15_uzaklik", "sma4h_uzaklik", "sma4h_egim", "mum4h_yuzde",
+           "max_kar", "max_zarar", "sonuc24", "durum"]
 
 oturum = requests.Session()
 son = {}
@@ -55,13 +59,12 @@ def telegram(msg):
         print("telegram hata:", e)
 
 
-def csv_ekle(kayit):
-    yeni = not os.path.exists(DOSYA)
-    with open(DOSYA, "a", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=ALANLAR)
-        if yeni:
-            w.writeheader()
-        w.writerow(kayit)
+def csv_yaz():
+    with open(DOSYA, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=ALANLAR, extrasaction="ignore", restval="")
+        w.writeheader()
+        for r in kayitlar:
+            w.writerow(r)
 
 
 def csv_yukle():
@@ -71,6 +74,8 @@ def csv_yukle():
         for r in csv.DictReader(f):
             r["zaman"] = float(r["zaman"])
             r["fiyat"] = float(r["fiyat"])
+            if not r.get("durum"):
+                r["durum"] = "eski"
             kayitlar.append(r)
             anahtar = f"{r['sembol']}|{r['tip']}"
             son[anahtar] = max(son.get(anahtar, 0), r["zaman"])
@@ -96,15 +101,21 @@ def rsi(vals, n):
     return 100.0 if ort_y == 0 else 100 - 100 / (1 + ort_k / ort_y)
 
 
-def sma4h_bilgi(s, fiyat):
+def bilgi4h(s, fiyat):
     """Sadece bilgi amaçlı. Hata verirse None döner, sinyali etkilemez."""
     try:
-        k = get("/fapi/v1/klines", symbol=s, interval="4h", limit=101)[:-1]
-        c = [float(x[4]) for x in k]
-        if len(c) < 100:
+        k = get("/fapi/v1/klines", symbol=s, interval="4h", limit=SMA_LEN + TREND_MUM + 2)
+        acik = k[-1]
+        c = [float(x[4]) for x in k[:-1]]
+        if len(c) < SMA_LEN + TREND_MUM:
             return None
-        sma = sum(c[-100:]) / 100
-        return sma, (fiyat - sma) / sma * 100
+        sma = sum(c[-SMA_LEN:]) / SMA_LEN
+        sma_p = sum(c[-SMA_LEN - TREND_MUM:-TREND_MUM]) / SMA_LEN
+        o4 = float(acik[1])
+        return {"sma": sma,
+                "uzaklik": (fiyat - sma) / sma * 100,
+                "egim": (sma - sma_p) / sma_p * 100,
+                "mum": (fiyat - o4) / o4 * 100}
     except Exception as e:
         print("4h hata", s, e)
         return None
@@ -153,20 +164,29 @@ def hesapla(s):
         "rsi": rsi_v, "sma_uzaklik": uzaklik}
 
 
-def sinyal_ekle(tip, s, fiyat, mum_yuzde, d):
+def sinyal_ekle(tip, s, fiyat, mum_yuzde, d, hac24):
     simdi = time.time()
     son[f"{s}|{tip}"] = simdi
+    b4 = bilgi4h(s, fiyat)
     kayit = {"zaman": simdi,
              "tarih": datetime.now(TZ).strftime("%Y-%m-%d %H:%M"),
-             "tip": tip, "sembol": s, "fiyat": fiyat}
+             "tip": tip, "sembol": s, "fiyat": fiyat,
+             "mum_yuzde": round(mum_yuzde, 2),
+             "hacim_x": round(d["hacim_x"], 1),
+             "hacim24_m": round(hac24 / 1e6, 2),
+             "rsi": round(d["rsi"]),
+             "sma15_uzaklik": round(d["sma_uzaklik"], 2),
+             "sma4h_uzaklik": round(b4["uzaklik"], 2) if b4 else "",
+             "sma4h_egim": round(b4["egim"], 2) if b4 else "",
+             "mum4h_yuzde": round(b4["mum"], 2) if b4 else "",
+             "max_kar": "", "max_zarar": "", "sonuc24": "", "durum": "acik"}
     kayitlar.append(kayit)
-    csv_ekle(kayit)
+    csv_yaz()
 
     yon = "🚀 KIRILIM AL" if tip == "KIRILIM_AL" else "🔻 KIRILIM SAT"
     isaret = "+" if tip == "KIRILIM_AL" else "-"
-    b4 = sma4h_bilgi(s, fiyat)
     if b4:
-        satir4 = f"4H SMA100: {b4[0]:.6g} | uzaklık: %{b4[1]:+.2f} (sadece bilgi)"
+        satir4 = f"4H SMA100: {b4['sma']:.6g} | uzaklık: %{b4['uzaklik']:+.2f} (sadece bilgi)"
     else:
         satir4 = "4H SMA100: alınamadı (sadece bilgi)"
     telegram(f"{yon} {s}\n{ZAMAN_DILIMI} açık mum: {isaret}%{mum_yuzde:.1f}\n"
@@ -174,6 +194,39 @@ def sinyal_ekle(tip, s, fiyat, mum_yuzde, d):
              f"Fiyat: {fiyat}\n"
              f"15m SMA100 uzaklık: %{d['sma_uzaklik']:+.2f}\n"
              f"{satir4}")
+
+
+def takip_guncelle():
+    degisti = False
+    for r in kayitlar:
+        if r.get("durum") != "acik" or time.time() - r["zaman"] < TAKIP_SURE + 900:
+            continue
+        try:
+            k = get("/fapi/v1/klines", symbol=r["sembol"], interval=ZAMAN_DILIMI,
+                    startTime=int(r["zaman"] * 1000), limit=96)
+            if len(k) < 96:
+                if time.time() - r["zaman"] > 3 * 86400:
+                    r["durum"] = "yok"
+                    degisti = True
+                continue
+            f0 = r["fiyat"]
+            hh = max(float(x[2]) for x in k)
+            ll = min(float(x[3]) for x in k)
+            ce = float(k[-1][4])
+            if r["tip"] == "KIRILIM_AL":
+                kar, zarar, sn = (hh - f0) / f0 * 100, (ll - f0) / f0 * 100, (ce - f0) / f0 * 100
+            else:
+                kar, zarar, sn = (f0 - ll) / f0 * 100, (f0 - hh) / f0 * 100, (f0 - ce) / f0 * 100
+            r["max_kar"] = round(kar, 2)
+            r["max_zarar"] = round(zarar, 2)
+            r["sonuc24"] = round(sn, 2)
+            r["durum"] = "bitti"
+            degisti = True
+        except Exception as e:
+            print("takip hata", r["sembol"], e)
+        time.sleep(0.1)
+    if degisti:
+        csv_yaz()
 
 
 def gunluk_rapor():
@@ -223,11 +276,12 @@ def tara():
             if not d:
                 continue
             fiyat = float(t["lastPrice"])
+            hac24 = float(t["quoteVolume"])
             simdi = time.time()
             if d["al"] and simdi - son.get(f"{s}|KIRILIM_AL", 0) >= COOLDOWN:
-                sinyal_ekle("KIRILIM_AL", s, fiyat, d["mum_al"], d)
+                sinyal_ekle("KIRILIM_AL", s, fiyat, d["mum_al"], d, hac24)
             if d["sat"] and simdi - son.get(f"{s}|KIRILIM_SAT", 0) >= COOLDOWN:
-                sinyal_ekle("KIRILIM_SAT", s, fiyat, d["mum_sat"], d)
+                sinyal_ekle("KIRILIM_SAT", s, fiyat, d["mum_sat"], d, hac24)
         except Exception as e:
             print(s, e)
         time.sleep(0.1)
@@ -239,6 +293,7 @@ while True:
         if time.time() - son_tarama >= TARAMA_ARALIK:
             son_tarama = time.time()
             tara()
+            takip_guncelle()
         simdi = datetime.now(TZ)
         if simdi.hour >= RAPOR_SAATI and son_rapor_gun != simdi.date():
             gunluk_rapor()
