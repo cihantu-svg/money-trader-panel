@@ -16,7 +16,7 @@ TAKIP_SURE = 24 * 3600  # sinyal sonrası takip süresi
 
 MUM_YUZDE = 7           # açık mum boyu: AL için open->high, SAT için open->low %
 SMA_LEN = 100
-SMA_YAKIN = 2.0         # SMA100'e en fazla %2 uzaklık (veya mum SMA'ya değmiş olmalı)
+SMA_YAKIN = 3.0         # SMA100'e en fazla %2 uzaklık (veya mum SMA'ya değmiş olmalı)
 TREND_MUM = 10          # 4H SMA eğimi için kaç 4H mum geriye bakılır
 
 BO_LEN = 20
