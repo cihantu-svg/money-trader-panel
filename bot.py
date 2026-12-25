@@ -1,4 +1,5 @@
 import os, time, csv, requests
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -8,15 +9,16 @@ BASE = "https://fapi.binance.com"
 TZ = ZoneInfo("Europe/London")
 
 TARAMA_ARALIK = 120     # 2 dakika
+PARALEL = 8             # aynı anda çekilen coin sayısı
 MIN_HACIM = 1_000_000   # 24s USDT hacim
 COOLDOWN = 3600         # aynı coin, aynı yön tekrar sinyal bekleme (1 saat)
 RAPOR_SAATI = 20        # Londra saati
 ZAMAN_DILIMI = "15m"
 TAKIP_SURE = 24 * 3600  # sinyal sonrası takip süresi
 
-MUM_YUZDE = 7           # açık mum boyu: AL için open->high, SAT için open->low %
+MUM_YUZDE = 5           # açık mum boyu: AL için open->high, SAT için open->low %
 SMA_LEN = 100
-SMA_YAKIN = 3.0         # SMA100'e en fazla %2 uzaklık (veya mum SMA'ya değmiş olmalı)
+SMA_YAKIN = 5.0         # SMA100'e en fazla %5 uzaklık (veya mum SMA'ya değmiş olmalı)
 TREND_MUM = 10          # 4H SMA eğimi için kaç 4H mum geriye bakılır
 
 BO_LEN = 20
@@ -161,7 +163,7 @@ def hesapla(s):
         "sat": kirilim_asagi and hacim_ok and mom_sat and mum_sat >= MUM_YUZDE and sma_ok,
         "mum_al": mum_al, "mum_sat": mum_sat,
         "hacim_x": v[-1] / vol_sma if vol_sma else 0,
-        "rsi": rsi_v, "sma_uzaklik": uzaklik}
+        "rsi": rsi_v, "sma_uzaklik": uzaklik, "fiyat": c[-1]}
 
 
 def sinyal_ekle(tip, s, fiyat, mum_yuzde, d, hac24):
@@ -264,27 +266,32 @@ def gunluk_rapor():
         telegram(metin[i:i + 3500])
 
 
+def guvenli_hesapla(t):
+    try:
+        return t, hesapla(t["symbol"])
+    except Exception as e:
+        print(t["symbol"], e)
+        return t, None
+
+
 def tara():
+    basla = time.time()
     tickerlar = [t for t in get("/fapi/v1/ticker/24hr")
                  if t["symbol"].endswith("USDT") and "_" not in t["symbol"]
                  and float(t["quoteVolume"]) >= MIN_HACIM]
     print(f"{len(tickerlar)} coin taranıyor")
-    for t in tickerlar:
-        s = t["symbol"]
-        try:
-            d = hesapla(s)
+    with ThreadPoolExecutor(max_workers=PARALEL) as havuz:
+        for t, d in havuz.map(guvenli_hesapla, tickerlar):
             if not d:
                 continue
-            fiyat = float(t["lastPrice"])
+            s = t["symbol"]
             hac24 = float(t["quoteVolume"])
             simdi = time.time()
             if d["al"] and simdi - son.get(f"{s}|KIRILIM_AL", 0) >= COOLDOWN:
-                sinyal_ekle("KIRILIM_AL", s, fiyat, d["mum_al"], d, hac24)
+                sinyal_ekle("KIRILIM_AL", s, d["fiyat"], d["mum_al"], d, hac24)
             if d["sat"] and simdi - son.get(f"{s}|KIRILIM_SAT", 0) >= COOLDOWN:
-                sinyal_ekle("KIRILIM_SAT", s, fiyat, d["mum_sat"], d, hac24)
-        except Exception as e:
-            print(s, e)
-        time.sleep(0.1)
+                sinyal_ekle("KIRILIM_SAT", s, d["fiyat"], d["mum_sat"], d, hac24)
+    print(f"Tarama süresi: {time.time() - basla:.0f} sn")
 
 
 csv_yukle()
