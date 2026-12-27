@@ -28,7 +28,7 @@ RSI_LEN = 14
 RSI_AL = 60
 RSI_SAT = 40
 
-# --- sadece etiket, sinyali etkilemez ---
+# --- sadece etiket (AL ve SAT), sinyali etkilemez ---
 SIKISMA_MUM = 24        # sinyalden önceki 6 saat
 SIKISMA_BANT = 3.0      # kapanış bandı en fazla %
 SIKISMA_GOVDE = 0.5     # ort. gövde, önceki 96 mumun en fazla bu katı
@@ -139,18 +139,28 @@ def etiket_bilgi(o, h, l, c, v):
     eski = govde[-n - 97:-n - 1]
     eski_ort = sum(eski) / len(eski)
     oran = sum(govde[-n - 1:-1]) / n / eski_ort if eski_ort else 1.0
-    etiket = []
+    temel = []
     if bant <= SIKISMA_BANT and oran < SIKISMA_GOVDE:
-        etiket.append("SIKIŞMA")
+        temel.append("SIKIŞMA")
     son_i = len(c) - 1
-    for i in range(max(20, son_i - 96), son_i - 11):     # 3-24 saat önce
-        ort = sum(v[i - 19:i + 1]) / 20
-        if (ort and v[i] >= GIRIS_HACIM * ort
-                and (h[i] - o[i]) / o[i] * 100 >= GIRIS_MUM
-                and min(c[i + 1:son_i]) >= l[i] * 0.99):
-            etiket.append("2. PATLAMA")
-            break
-    return " + ".join(etiket), bant, oran
+    sonuc = {}
+    for tip in ("KIRILIM_AL", "KIRILIM_SAT"):
+        etiket = list(temel)
+        for i in range(max(20, son_i - 96), son_i - 11):     # 3-24 saat önce
+            ort = sum(v[i - 19:i + 1]) / 20
+            if not ort or v[i] < GIRIS_HACIM * ort:
+                continue
+            if tip == "KIRILIM_AL":
+                uygun = ((h[i] - o[i]) / o[i] * 100 >= GIRIS_MUM
+                         and min(c[i + 1:son_i]) >= l[i] * 0.99)
+            else:
+                uygun = ((o[i] - l[i]) / o[i] * 100 >= GIRIS_MUM
+                         and max(c[i + 1:son_i]) <= h[i] * 1.01)
+            if uygun:
+                etiket.append("2. PATLAMA")
+                break
+        sonuc[tip] = " + ".join(etiket)
+    return sonuc, bant, oran
 
 
 def hesapla(s):
@@ -213,7 +223,7 @@ def sinyal_ekle(tip, s, fiyat, mum_yuzde, d, hac24):
              "sma4h_egim": round(b4["egim"], 2) if b4 else "",
              "mum4h_yuzde": round(b4["mum"], 2) if b4 else "",
              "max_kar": "", "max_zarar": "", "sonuc24": "", "durum": "acik",
-             "etiket": d["etiket"][0] if tip == "KIRILIM_AL" else "",
+             "etiket": d["etiket"][0][tip],
              "bant_6s": round(d["etiket"][1], 2),
              "govde_orani": round(d["etiket"][2], 2)}
     kayitlar.append(kayit)
