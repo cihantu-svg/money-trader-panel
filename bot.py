@@ -1,6 +1,6 @@
 import os, time, csv, requests
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 TOKEN = os.getenv("TELEGRAM_TOKEN")
@@ -28,10 +28,17 @@ RSI_LEN = 14
 RSI_AL = 60
 RSI_SAT = 40
 
+# --- sadece etiket, sinyali etkilemez ---
+SIKISMA_MUM = 24        # sinyalden önceki 6 saat
+SIKISMA_BANT = 3.0      # kapanış bandı en fazla %
+SIKISMA_GOVDE = 0.5     # ort. gövde, önceki 96 mumun en fazla bu katı
+GIRIS_HACIM = 3.0       # ilk para girişi: hacim katı
+GIRIS_MUM = 4.0         # ilk para girişi: open->high %
+
 DOSYA = "sinyaller.csv"
 ALANLAR = ["zaman", "tarih", "tip", "sembol", "fiyat", "mum_yuzde", "hacim_x", "hacim24_m",
            "rsi", "sma15_uzaklik", "sma4h_uzaklik", "sma4h_egim", "mum4h_yuzde",
-           "max_kar", "max_zarar", "sonuc24", "durum"]
+           "max_kar", "max_zarar", "sonuc24", "durum", "etiket", "bant_6s", "govde_orani"]
 
 oturum = requests.Session()
 son = {}
@@ -123,6 +130,29 @@ def bilgi4h(s, fiyat):
         return None
 
 
+def etiket_bilgi(o, h, l, c, v):
+    """Son (sinyal) mumdan önceki mumlara bakar."""
+    n = SIKISMA_MUM
+    onceki = c[-n - 1:-1]
+    bant = (max(onceki) - min(onceki)) / min(onceki) * 100
+    govde = [abs(c[i] - o[i]) / o[i] for i in range(len(c))]
+    eski = govde[-n - 97:-n - 1]
+    eski_ort = sum(eski) / len(eski)
+    oran = sum(govde[-n - 1:-1]) / n / eski_ort if eski_ort else 1.0
+    etiket = []
+    if bant <= SIKISMA_BANT and oran < SIKISMA_GOVDE:
+        etiket.append("SIKIŞMA")
+    son_i = len(c) - 1
+    for i in range(max(20, son_i - 96), son_i - 11):     # 3-24 saat önce
+        ort = sum(v[i - 19:i + 1]) / 20
+        if (ort and v[i] >= GIRIS_HACIM * ort
+                and (h[i] - o[i]) / o[i] * 100 >= GIRIS_MUM
+                and min(c[i + 1:son_i]) >= l[i] * 0.99):
+            etiket.append("2. PATLAMA")
+            break
+    return " + ".join(etiket), bant, oran
+
+
 def hesapla(s):
     """Son (AÇIK) 15m mumda sinyal var mı?"""
     k = get("/fapi/v1/klines", symbol=s, interval=ZAMAN_DILIMI, limit=300)
@@ -163,7 +193,8 @@ def hesapla(s):
         "sat": kirilim_asagi and hacim_ok and mom_sat and mum_sat >= MUM_YUZDE and sma_ok,
         "mum_al": mum_al, "mum_sat": mum_sat,
         "hacim_x": v[-1] / vol_sma if vol_sma else 0,
-        "rsi": rsi_v, "sma_uzaklik": uzaklik, "fiyat": c[-1]}
+        "rsi": rsi_v, "sma_uzaklik": uzaklik, "fiyat": c[-1],
+        "etiket": etiket_bilgi(o, h, l, c, v)}
 
 
 def sinyal_ekle(tip, s, fiyat, mum_yuzde, d, hac24):
@@ -181,7 +212,10 @@ def sinyal_ekle(tip, s, fiyat, mum_yuzde, d, hac24):
              "sma4h_uzaklik": round(b4["uzaklik"], 2) if b4 else "",
              "sma4h_egim": round(b4["egim"], 2) if b4 else "",
              "mum4h_yuzde": round(b4["mum"], 2) if b4 else "",
-             "max_kar": "", "max_zarar": "", "sonuc24": "", "durum": "acik"}
+             "max_kar": "", "max_zarar": "", "sonuc24": "", "durum": "acik",
+             "etiket": d["etiket"][0] if tip == "KIRILIM_AL" else "",
+             "bant_6s": round(d["etiket"][1], 2),
+             "govde_orani": round(d["etiket"][2], 2)}
     kayitlar.append(kayit)
     csv_yaz()
 
@@ -195,7 +229,8 @@ def sinyal_ekle(tip, s, fiyat, mum_yuzde, d, hac24):
              f"Hacim: {d['hacim_x']:.1f}x | RSI: {d['rsi']:.0f}\n"
              f"Fiyat: {fiyat}\n"
              f"15m SMA100 uzaklık: %{d['sma_uzaklik']:+.2f}\n"
-             f"{satir4}")
+             f"{satir4}"
+             + (f"\n🏷 {kayit['etiket']}" if kayit["etiket"] else ""))
 
 
 def takip_guncelle():
@@ -231,9 +266,23 @@ def takip_guncelle():
         csv_yaz()
 
 
+def en_iyi_fiyat(r):
+    """Sinyalden sonraki en yüksek (SAT için en düşük) fiyat, 1 dakikalık mumlardan."""
+    try:
+        k = get("/fapi/v1/klines", symbol=r["sembol"], interval="1m",
+                startTime=int(r["zaman"] * 1000), limit=1500)
+        if r["tip"] == "KIRILIM_AL":
+            return max([float(x[2]) for x in k] + [r["fiyat"]])
+        return min([float(x[3]) for x in k] + [r["fiyat"]])
+    except Exception as e:
+        print("en iyi fiyat hata", r["sembol"], e)
+        return None
+
+
 def gunluk_rapor():
     simdi = datetime.now(TZ)
-    gun_basi = simdi.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    gun_basi = (simdi - timedelta(days=1)).replace(
+        hour=RAPOR_SAATI, minute=0, second=0, microsecond=0).timestamp()   # dün 20:00
     bugun = [r for r in kayitlar if r["zaman"] >= gun_basi]
     al = [r for r in bugun if r["tip"] == "KIRILIM_AL"]
     sat = [r for r in bugun if r["tip"] == "KIRILIM_SAT"]
@@ -246,20 +295,28 @@ def gunluk_rapor():
 
     satirlar = []
     toplam = []
+    zirveler = []
     for r in bugun:
         simdiki = fiyatlar.get(r["sembol"])
-        if not simdiki:
+        zirve = en_iyi_fiyat(r)
+        if not simdiki or zirve is None:
             continue
-        degisim = (simdiki - r["fiyat"]) / r["fiyat"] * 100
-        if r["tip"] == "KIRILIM_SAT":
-            degisim = -degisim
+        yon_k = 1 if r["tip"] == "KIRILIM_AL" else -1
+        degisim = (simdiki - r["fiyat"]) / r["fiyat"] * 100 * yon_k
+        en_iyi = (zirve - r["fiyat"]) / r["fiyat"] * 100 * yon_k
         toplam.append(degisim)
+        zirveler.append(en_iyi)
         yon = "AL" if r["tip"] == "KIRILIM_AL" else "SAT"
-        satirlar.append(f"{yon} {r['sembol']} {r['fiyat']} → %{degisim:+.2f}")
+        ad = "en yüksek" if yon == "AL" else "en düşük"
+        etiket = f" [{r['etiket']}]" if r.get("etiket") else ""
+        satirlar.append(f"{yon} {r['sembol']}{etiket}\n  giriş {r['fiyat']} | {ad} {zirve} "
+                        f"(%{en_iyi:+.2f}) | şimdi %{degisim:+.2f}")
 
     ort = sum(toplam) / len(toplam) if toplam else 0
+    ort_z = sum(zirveler) / len(zirveler) if zirveler else 0
     ust = (f"📅 Günlük rapor ({simdi.strftime('%Y-%m-%d')})\n"
-           f"Bugün sinyal: {len(bugun)} (AL: {len(al)} | SAT: {len(sat)})\n"
+           f"Dün {RAPOR_SAATI}:00'den beri sinyal: {len(bugun)} (AL: {len(al)} | SAT: {len(sat)})\n"
+           f"Ort. lehine en uç hareket: %{ort_z:+.2f}\n"
            f"Şu an ort. lehine hareket: %{ort:+.2f}\n")
     metin = ust + "\n" + "\n".join(satirlar)
     for i in range(0, len(metin), 3500):
