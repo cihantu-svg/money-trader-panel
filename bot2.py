@@ -7,7 +7,7 @@ TOKEN = os.getenv("TELEGRAM_TOKEN")
 CHAT = os.getenv("TELEGRAM_CHAT_ID")
 BASE = "https://fapi.binance.com"
 TZ = ZoneInfo("Europe/London")
-RAPOR_SAATI = 20        # Londra saati
+RAPOR_SAATI = 21        # Londra saati, günde 1 kere
 DOSYA = "sinyaller_test.csv"
 ALANLAR = ["zaman", "acilis", "sembol", "yon", "fiyat"]
 
@@ -223,7 +223,9 @@ def tara():
 
 for r in oku():
     gonderilen[(r["sembol"], r["yon"])] = r["acilis"]
-son_rapor_gun = None
+# 21:00'den sonra başlatılırsa bugün rapor atmaz, yarın 21:00'i bekler
+acilis_ani = datetime.now(TZ)
+son_rapor_gun = acilis_ani.date() if acilis_ani.hour >= RAPOR_SAATI else None
 
 while True:
     basla = time.time()
