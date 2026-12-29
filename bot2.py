@@ -1,143 +1,238 @@
-import os, sys, time, asyncio, subprocess
-
-try:
-    import aiohttp
-except ImportError:
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "aiohttp"])
-    import aiohttp
+import os, time, csv, requests
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 TOKEN = os.getenv("TELEGRAM_TOKEN")
 CHAT = os.getenv("TELEGRAM_CHAT_ID")
 BASE = "https://fapi.binance.com"
+TZ = ZoneInfo("Europe/London")
+RAPOR_SAATI = 20        # Londra saati
+DOSYA = "sinyaller_test.csv"
+ALANLAR = ["zaman", "acilis", "sembol", "yon", "fiyat"]
 
-TARAMA_ARALIK = 3600    # 1 saatte bir tara
-ZAMAN_DILIMI = "4h"
-MUM_YUZDE = 10          # açık 4H mum: AL için open->high, SAT için open->low %
-BO_LEN = 20             # kırılım referansı: önceki 20 kapanmış mum
-MIN_HACIM = 1_000_000   # 24s USDT hacim (0 yaparsan filtre kalkar)
-ESZAMANLI = 10          # aynı anda kaç istek
+TARAMA_ARALIK = 60      # saniye
+PARALEL = 8
+MUM_YUZDE = 5           # açık mum: AL open->high, SAT open->low %
+# Kırılım
+BO_LEN = 20
+BO_TAMPON = 0.5
+HACIM_CARPAN = 2.0
+RSI_AL = 60
+RSI_SAT = 40
+# Pump / Dump
+PUMP_LEN = 12
+PUMP_HACIM = 1.2
+PUMP_GOVDE = 1.2
+BEKLEME = 10 * 900 * 1000   # aynı coin, aynı yön için 10 mum (ms)
 
-# --- Delta filtresi: kırılımdan ÖNCEKİ son kapanmış 4H mumda ani delta hareketi ---
-DELTA_FILTRE = True     # False yaparsan filtre kapanır, bot eskisi gibi çalışır
-DELTA_PENCERE = 20      # "normal" delta büyüklüğü: ondan önceki 20 kapanmış mumun ortalama |delta|'sı
-DELTA_KAT = 2.0         # önceki mumun deltası, normalin en az kaç katı olsun (ani artış)
-                        # AL için delta POZİTİF, SAT için NEGATİF olmalı
-
-gonderildi = set()      # aynı 4H mumda aynı coin/yön tekrar gitmesin
-delta_elenen = 0        # bu taramada delta filtresine takılan sinyal sayısı
-
-
-def delta(x):
-    """Bir kline'ın deltası: alıcı hacmi - satıcı hacmi (USDT)."""
-    return 2 * float(x[10]) - float(x[7])
-
-
-async def get(oturum, path, **p):
-    for _ in range(3):
-        async with oturum.get(BASE + path, params=p) as r:
-            if r.status in (418, 429):
-                bekle = int(r.headers.get("Retry-After", 60))
-                print(f"Rate limit, {bekle} sn bekleniyor")
-                await asyncio.sleep(bekle)
-                continue
-            r.raise_for_status()
-            return await r.json()
-    raise RuntimeError("Rate limit devam ediyor")
+oturum = requests.Session()
+gonderilen = {}             # (sembol, yön) -> son sinyal mumunun açılış zamanı
 
 
-async def telegram(oturum, msg):
+def get(path, **p):
+    r = oturum.get(BASE + path, params=p, timeout=15)
+    if r.status_code in (418, 429):
+        bekle = int(r.headers.get("Retry-After", 120))
+        print(f"Rate limit, {bekle} sn bekleniyor")
+        time.sleep(bekle)
+    r.raise_for_status()
+    # limit dakikada 2400, diğer bota pay bırak
+    if int(r.headers.get("X-MBX-USED-WEIGHT-1M", 0)) > 1800:
+        time.sleep(60 - time.time() % 60 + 1)
+    return r.json()
+
+
+def telegram(msg):
     try:
-        async with oturum.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-                               data={"chat_id": CHAT, "text": msg}) as r:
-            await r.read()
+        r = oturum.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+                        data={"chat_id": CHAT, "text": msg}, timeout=15)
+        r.raise_for_status()
+        return True
     except Exception as e:
-        print("telegram hata:", e)
+        print("telegram hata:", type(e).__name__)
+        return False
 
 
-async def kontrol(oturum, sem, t):
-    global delta_elenen
-    s = t["symbol"]
-    async with sem:
+def kaydet(s, yon, acilis, fiyat):
+    yeni = not os.path.exists(DOSYA)
+    with open(DOSYA, "a", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        if yeni:
+            w.writerow(ALANLAR)
+        w.writerow([time.time(), acilis, s, yon, fiyat])
+
+
+def oku():
+    if not os.path.exists(DOSYA):
+        return []
+    with open(DOSYA, newline="", encoding="utf-8") as f:
+        return [{"zaman": float(r["zaman"]), "acilis": int(r["acilis"]), "sembol": r["sembol"],
+                 "yon": int(r["yon"]), "fiyat": float(r["fiyat"])} for r in csv.DictReader(f)]
+
+
+def rapor():
+    simdi = datetime.now(TZ)
+    bas = (simdi - timedelta(days=1)).replace(
+        hour=RAPOR_SAATI, minute=0, second=0, microsecond=0).timestamp()
+    liste = [r for r in oku() if r["zaman"] >= bas]
+    fiyatlar = {x["symbol"]: float(x["price"]) for x in get("/fapi/v1/ticker/price")}
+    satirlar, uclar, sonlar = [], [], []
+    for r in liste:
+        s, yon, giris = r["sembol"], r["yon"], r["fiyat"]
         try:
-            k = await get(oturum, "/fapi/v1/klines", symbol=s,
-                          interval=ZAMAN_DILIMI, limit=max(BO_LEN, DELTA_PENCERE) + 2)
+            k = get("/fapi/v1/klines", symbol=s, interval="1m",
+                    startTime=int(r["zaman"] * 1000), limit=1500)
+            if yon == 1:
+                uc = max([float(x[2]) for x in k] + [giris])
+            else:
+                uc = min([float(x[3]) for x in k] + [giris])
+            son = fiyatlar[s]
         except Exception as e:
-            print(s, e)
-            return
-    if len(k) < max(BO_LEN, DELTA_PENCERE) + 2:
-        return
-
-    acik = k[-1]                      # henüz kapanmamış 4H mum
-    onceki = k[-BO_LEN - 1:-1]        # önceki 20 kapanmış mum
-    mum_zaman = acik[0]
-    o, h, l, fiyat = float(acik[1]), float(acik[2]), float(acik[3]), float(acik[4])
-    direnc = max(float(x[2]) for x in onceki)
-    destek = min(float(x[3]) for x in onceki)
-    kalan_dk = max(0, (acik[6] / 1000 - time.time()) / 60)
-
-    al_yuzde = (h - o) / o * 100
-    sat_yuzde = (o - l) / o * 100
-
-    sinyaller = []
-    if h > direnc and al_yuzde >= MUM_YUZDE:
-        geri = (h - fiyat) / h * 100
-        sinyaller.append(("AL", "🚀 4H KIRILIM AL", f"+%{al_yuzde:.1f}", f"Tepeden geri çekilme: %{geri:.1f}"))
-    if l < destek and sat_yuzde >= MUM_YUZDE:
-        geri = (fiyat - l) / l * 100
-        sinyaller.append(("SAT", "🔻 4H KIRILIM SAT", f"-%{sat_yuzde:.1f}", f"Dipten geri dönüş: %{geri:.1f}"))
-    if not sinyaller:
-        return
-
-    # Kırılımdan ÖNCEKİ son kapanmış 4H mumun deltası, normalin kaç katı?
-    onceki_mum = k[-2]
-    d_onceki = delta(onceki_mum)
-    qv_onceki = float(onceki_mum[7])
-    oran = d_onceki / qv_onceki * 100 if qv_onceki > 0 else 0.0
-    normal = [abs(delta(x)) for x in k[-2 - DELTA_PENCERE:-2]]
-    ort = sum(normal) / len(normal) if normal else 0.0
-    kat = d_onceki / ort if ort > 0 else 0.0          # işaretli: + alıcı, - satıcı
-
-    for yon, baslik, yuzde, geri_metin in sinyaller:
-        anahtar = f"{s}|{yon}|{mum_zaman}"
-        if anahtar in gonderildi:
+            print("rapor hata", s, e)
             continue
-        if DELTA_FILTRE:
-            gecti = kat >= DELTA_KAT if yon == "AL" else kat <= -DELTA_KAT
-            if not gecti:
-                delta_elenen += 1
-                continue                    # takılan sinyal gonderildi sayilmaz: sonraki taramada tekrar denenir
-        gonderildi.add(anahtar)
-        await telegram(oturum,
-            f"{baslik} {s}\n"
-            f"4H mum (açık): {yuzde}\n"
-            f"Fiyat: {fiyat} | {geri_metin}\n"
-            f"Önceki 4H mum deltası: {d_onceki/1e3:+.0f}K (hacmin %{oran:+.0f}'i) = normalin {kat:+.1f} katı\n"
-            f"Mum kapanışına: {kalan_dk:.0f} dk\n"
-            f"24s hacim: {float(t['quoteVolume'])/1e6:.1f}M | 24s değişim: %{t['priceChangePercent']}")
+        uc_y = (uc - giris) / giris * 100 * yon
+        son_y = (son - giris) / giris * 100 * yon
+        uclar.append(uc_y)
+        sonlar.append(son_y)
+        satirlar.append(f"{'AL' if yon == 1 else 'SAT'} {s}\n  giriş {giris} | "
+                        f"{'en yüksek' if yon == 1 else 'en düşük'} {uc} (%{uc_y:+.2f}) | "
+                        f"şimdi %{son_y:+.2f}")
+    metin = (f"📅 PUMP/DUMP + KIRILIM raporu ({simdi.strftime('%Y-%m-%d')})\n"
+             f"Sinyal: {len(liste)}\n")
+    if uclar:
+        metin += (f"Ort. lehine en uç hareket: %{sum(uclar) / len(uclar):+.2f}\n"
+                  f"Şu an ort. lehine hareket: %{sum(sonlar) / len(sonlar):+.2f}\n")
+    parca = metin
+    for satir in satirlar:
+        if len(parca) + len(satir) > 3500:
+            telegram(parca)
+            parca = ""
+        parca += "\n" + satir
+    telegram(parca)
 
 
-async def tara(oturum):
-    global delta_elenen
-    delta_elenen = 0
-    tickerlar = [t for t in await get(oturum, "/fapi/v1/ticker/24hr")
-                 if t["symbol"].endswith("USDT") and "_" not in t["symbol"]
-                 and float(t["quoteVolume"]) >= MIN_HACIM]
-    print(f"{len(tickerlar)} coin taranıyor")
-    sem = asyncio.Semaphore(ESZAMANLI)
-    await asyncio.gather(*(kontrol(oturum, sem, t) for t in tickerlar))
-    if DELTA_FILTRE:
-        print(f"Delta filtresine takılan sinyal: {delta_elenen}")
+def ema(vals, n):
+    k = 2 / (n + 1)
+    out = [vals[0]]
+    for x in vals[1:]:
+        out.append(x * k + out[-1] * (1 - k))
+    return out
 
 
-async def main():
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as oturum:
-        while True:
-            try:
-                await tara(oturum)
-            except Exception as e:
-                print("hata:", e)
-            await asyncio.sleep(TARAMA_ARALIK)
+def rsi(vals, n=14):
+    d = [vals[i] - vals[i - 1] for i in range(1, len(vals))]
+    ort_k = sum(max(x, 0) for x in d[:n]) / n
+    ort_y = sum(max(-x, 0) for x in d[:n]) / n
+    for x in d[n:]:
+        ort_k = (ort_k * (n - 1) + max(x, 0)) / n
+        ort_y = (ort_y * (n - 1) + max(-x, 0)) / n
+    return 100.0 if ort_y == 0 else 100 - 100 / (1 + ort_k / ort_y)
 
 
-if __name__ == "__main__":
-    asyncio.run(main())
+def kosullar(k, i, yon):
+    """i numaralı mumda (kirilim, pump/dump) var mı? yon: 1 AL, -1 SAT"""
+    o = float(k[i][1])
+    c = [float(x[4]) for x in k[:i + 1]]
+    v = [float(x[5]) for x in k[i - 19:i + 1]]
+    ort = sum(v) / 20
+    if ort <= 0 or o <= 0:
+        return False, False
+    hacim_x = v[-1] / ort
+    sutun = 2 if yon == 1 else 3            # high / low
+    uc = max if yon == 1 else min
+
+    seviye = uc(float(x[sutun]) for x in k[i - BO_LEN:i])
+    kirilim = ((c[-1] - seviye * (1 + yon * BO_TAMPON / 100)) * yon > 0
+               and (c[-2] - seviye) * yon <= 0
+               and hacim_x > HACIM_CARPAN)
+    if kirilim:
+        macd = [a - b for a, b in zip(ema(c, 12), ema(c, 26))]
+        rsi_v = rsi(c)
+        fark = macd[-1] - ema(macd, 9)[-1]
+        kirilim = (rsi_v > RSI_AL if yon == 1 else rsi_v < RSI_SAT) and fark * yon > 0
+
+    onceki = uc(float(x[sutun]) for x in k[i - PUMP_LEN:i])
+    govde = (c[-1] - o) / o * 100 * yon
+    pump = (govde >= PUMP_GOVDE and (c[-1] - onceki) * yon > 0
+            and hacim_x >= PUMP_HACIM)
+    return kirilim, pump
+
+
+def mum_boyu(mum, yon):
+    o = float(mum[1])
+    return (float(mum[2 if yon == 1 else 3]) - o) / o * 100 * yon
+
+
+def sinyal_var(k, j, yon):
+    """j mumu %5+ ise; kırılım ve pump/dump aynı mumda ya da yan yana iki mumda mı?"""
+    if j < 60 or mum_boyu(k[j], yon) < MUM_YUZDE:
+        return None
+    kir, pump = kosullar(k, j, yon)
+    if not (kir or pump):
+        return None
+    if kir and pump:
+        return "aynı mumda"
+    onceki_kir, onceki_pump = kosullar(k, j - 1, yon)
+    ad = "PUMP" if yon == 1 else "DUMP"
+    if kir and onceki_pump:
+        return f"önce {ad}, sonra kırılım"
+    if pump and onceki_kir:
+        return f"önce kırılım, sonra {ad}"
+    return None
+
+
+def hesapla(s):
+    """Açık mum ve az önce kapanan mum kontrol edilir."""
+    try:
+        kisa = get("/fapi/v1/klines", symbol=s, interval="15m", limit=2)
+        if not any(mum_boyu(x, y) >= MUM_YUZDE for x in kisa for y in (1, -1)):
+            return []
+        k = get("/fapi/v1/klines", symbol=s, interval="15m", limit=300)
+        bulunan = []
+        for j in (len(k) - 2, len(k) - 1):
+            for yon in (1, -1):
+                durum = sinyal_var(k, j, yon)
+                if durum:
+                    bulunan.append((s, yon, k[j][0], mum_boyu(k[j], yon),
+                                    durum, float(k[-1][4])))
+        return bulunan
+    except Exception as e:
+        print(s, e)
+        return []
+
+
+def tara():
+    basla = time.time()
+    semboller = [x["symbol"] for x in get("/fapi/v1/exchangeInfo")["symbols"]
+                 if x["quoteAsset"] == "USDT" and x["contractType"] == "PERPETUAL"
+                 and x["status"] == "TRADING"]
+    with ThreadPoolExecutor(max_workers=PARALEL) as havuz:
+        for bulunan in havuz.map(hesapla, semboller):
+            for s, yon, acilis, mum, durum, fiyat in bulunan:
+                if (s, yon) in gonderilen and acilis - gonderilen[(s, yon)] < BEKLEME:
+                    continue
+                baslik = "🚀 KIRILIM + PUMP AL" if yon == 1 else "🔻 KIRILIM + DUMP SAT"
+                isaret = "+" if yon == 1 else "-"
+                if telegram(f"{baslik} {s}\n15m mum: {isaret}%{mum:.1f}\n"
+                            f"{durum}\nFiyat: {fiyat}"):
+                    gonderilen[(s, yon)] = acilis
+                    kaydet(s, yon, acilis, fiyat)
+    print(f"{len(semboller)} coin, {time.time() - basla:.0f} sn")
+
+
+for r in oku():
+    gonderilen[(r["sembol"], r["yon"])] = r["acilis"]
+son_rapor_gun = None
+
+while True:
+    basla = time.time()
+    try:
+        tara()
+        simdi = datetime.now(TZ)
+        if simdi.hour >= RAPOR_SAATI and son_rapor_gun != simdi.date():
+            rapor()
+            son_rapor_gun = simdi.date()
+    except Exception as e:
+        print("hata:", e)
+    time.sleep(max(5, TARAMA_ARALIK - (time.time() - basla)))
