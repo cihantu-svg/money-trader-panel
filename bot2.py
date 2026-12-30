@@ -8,8 +8,10 @@ CHAT = os.getenv("TELEGRAM_CHAT_ID")
 BASE = "https://fapi.binance.com"
 TZ = ZoneInfo("Europe/London")
 RAPOR_SAATI = 21        # Londra saati, günde 1 kere
+RAPOR_GUN = 3           # raporda kaç günlük sinyal takip edilir
 DOSYA = "sinyaller_test.csv"
-ALANLAR = ["zaman", "acilis", "sembol", "yon", "fiyat"]
+ALANLAR = ["zaman", "acilis", "sembol", "yon", "fiyat",
+           "hacim_x", "hacim24", "rsi", "durum"]
 
 TARAMA_ARALIK = 60      # saniye
 PARALEL = 8
@@ -25,9 +27,11 @@ PUMP_LEN = 12
 PUMP_HACIM = 1.2
 PUMP_GOVDE = 1.2
 BEKLEME = 10 * 900 * 1000   # aynı coin, aynı yön için 10 mum (ms)
+ONAY_MUM = 45           # 1dk PUMP/DUMP bu kadar mum içinde gelmeli
 
 oturum = requests.Session()
 gonderilen = {}             # (sembol, yön) -> son sinyal mumunun açılış zamanı
+bekleyen = {}               # (sembol, yön) -> 1dk onayı bekleyen sinyal
 
 
 def get(path, **p):
@@ -54,26 +58,37 @@ def telegram(msg):
         return False
 
 
-def kaydet(s, yon, acilis, fiyat):
-    yeni = not os.path.exists(DOSYA)
-    with open(DOSYA, "a", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        if yeni:
-            w.writerow(ALANLAR)
-        w.writerow([time.time(), acilis, s, yon, fiyat])
-
-
 def oku():
     if not os.path.exists(DOSYA):
         return []
     with open(DOSYA, newline="", encoding="utf-8") as f:
-        return [{"zaman": float(r["zaman"]), "acilis": int(r["acilis"]), "sembol": r["sembol"],
-                 "yon": int(r["yon"]), "fiyat": float(r["fiyat"])} for r in csv.DictReader(f)]
+        liste = []
+        for r in csv.DictReader(f):
+            satir = {a: r.get(a) or "" for a in ALANLAR}
+            satir.update(zaman=float(r["zaman"]), acilis=int(r["acilis"]),
+                         yon=int(r["yon"]), fiyat=float(r["fiyat"]))
+            liste.append(satir)
+        return liste
+
+
+def kaydet(s, yon, acilis, fiyat, hacim_x, hacim24, rsi_v, durum):
+    liste = oku()
+    liste.append(dict(zip(ALANLAR, [time.time(), acilis, s, yon, fiyat,
+                                    hacim_x, hacim24, rsi_v, durum])))
+    # dosya baştan yazılır, eski kayıtlar da yeni sütunlara uyar
+    with open(DOSYA, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=ALANLAR)
+        w.writeheader()
+        w.writerows(liste)
+
+
+def saat(t):
+    return datetime.fromtimestamp(t, TZ).strftime("%d.%m %H:%M")
 
 
 def rapor():
     simdi = datetime.now(TZ)
-    bas = (simdi - timedelta(days=1)).replace(
+    bas = (simdi - timedelta(days=RAPOR_GUN)).replace(
         hour=RAPOR_SAATI, minute=0, second=0, microsecond=0).timestamp()
     liste = [r for r in oku() if r["zaman"] >= bas]
     fiyatlar = {x["symbol"]: float(x["price"]) for x in get("/fapi/v1/ticker/price")}
@@ -81,12 +96,11 @@ def rapor():
     for r in liste:
         s, yon, giris = r["sembol"], r["yon"], r["fiyat"]
         try:
-            k = get("/fapi/v1/klines", symbol=s, interval="1m",
+            k = get("/fapi/v1/klines", symbol=s, interval="5m",
                     startTime=int(r["zaman"] * 1000), limit=1500)
-            if yon == 1:
-                uc = max([float(x[2]) for x in k] + [giris])
-            else:
-                uc = min([float(x[3]) for x in k] + [giris])
+            sutun = 2 if yon == 1 else 3
+            noktalar = [(giris, r["zaman"])] + [(float(x[sutun]), x[0] / 1000) for x in k]
+            uc, uc_zaman = (max if yon == 1 else min)(noktalar, key=lambda n: n[0])
             son = fiyatlar[s]
         except Exception as e:
             print("rapor hata", s, e)
@@ -95,10 +109,14 @@ def rapor():
         son_y = (son - giris) / giris * 100 * yon
         uclar.append(uc_y)
         sonlar.append(son_y)
-        satirlar.append(f"{'AL' if yon == 1 else 'SAT'} {s}\n  giriş {giris} | "
-                        f"{'en yüksek' if yon == 1 else 'en düşük'} {uc} (%{uc_y:+.2f}) | "
-                        f"şimdi %{son_y:+.2f}")
-    metin = (f"📅 PUMP/DUMP + KIRILIM raporu ({simdi.strftime('%Y-%m-%d')})\n"
+        satir = (f"{'AL' if yon == 1 else 'SAT'} {s} ({saat(r['zaman'])})\n  giriş {giris} | "
+                 f"{'en yüksek' if yon == 1 else 'en düşük'} {uc} (%{uc_y:+.2f}, "
+                 f"{saat(uc_zaman)}) | şimdi %{son_y:+.2f}")
+        if r["durum"]:
+            satir += (f"\n  hacim {r['hacim_x']}x | 24s {r['hacim24']}M$ | "
+                      f"RSI {r['rsi']} | {r['durum']}")
+        satirlar.append(satir)
+    metin = (f"📅 PUMP/DUMP + KIRILIM raporu ({simdi.strftime('%Y-%m-%d')}), son {RAPOR_GUN} gün\n"
              f"Sinyal: {len(liste)}\n")
     if uclar:
         metin += (f"Ort. lehine en uç hareket: %{sum(uclar) / len(uclar):+.2f}\n"
@@ -194,12 +212,51 @@ def hesapla(s):
             for yon in (1, -1):
                 durum = sinyal_var(k, j, yon)
                 if durum:
+                    hacim_x = float(k[j][5]) / (sum(float(x[5]) for x in k[j - 19:j + 1]) / 20)
+                    rsi_v = rsi([float(x[4]) for x in k[:j + 1]])
                     bulunan.append((s, yon, k[j][0], mum_boyu(k[j], yon),
-                                    durum, float(k[-1][4])))
+                                    durum, float(k[-1][4]),
+                                    round(hacim_x, 1), round(rsi_v)))
         return bulunan
     except Exception as e:
         print(s, e)
         return []
+
+
+def hacim_24s(s):
+    """24 saatlik hacim, milyon USDT."""
+    try:
+        return round(float(get("/fapi/v1/ticker/24hr", symbol=s)["quoteVolume"]) / 1e6, 1)
+    except Exception as e:
+        print(s, e)
+        return "?"
+
+
+def onay_kontrol():
+    """Bekleyen sinyalde 1dk PUMP/DUMP geldiyse mesajı atar, süre dolduysa siler."""
+    for (s, yon), b in list(bekleyen.items()):
+        son = b["bas"] + ONAY_MUM * 60000
+        try:
+            k = get("/fapi/v1/klines", symbol=s, interval="1m", limit=99,
+                    endTime=int(min(time.time() * 1000, son - 1)))
+            sira = next((i for i in range(20, len(k))
+                         if b["bas"] <= k[i][0] < son and kosullar(k, i, yon)[1]), None)
+            if sira is None:
+                if time.time() * 1000 >= son:
+                    del bekleyen[(s, yon)]
+                continue
+            fiyat = float(k[-1][4])
+            baslik = "🚀 KIRILIM + PUMP AL" if yon == 1 else "🔻 KIRILIM + DUMP SAT"
+            isaret = "+" if yon == 1 else "-"
+            ad = "PUMP" if yon == 1 else "DUMP"
+            kacinci = (k[sira][0] - b["bas"]) // 60000 + 1
+            if telegram(f"{baslik} {s}\n15m mum: {isaret}%{b['mum']:.1f}\n{b['durum']}\n"
+                        f"1dk {ad} onayı: {kacinci}. mum\nFiyat: {fiyat}"):
+                del bekleyen[(s, yon)]
+                kaydet(s, yon, b["acilis"], fiyat, b["hacim_x"], hacim_24s(s),
+                       b["rsi"], b["durum"])
+        except Exception as e:
+            print("onay hata", s, e)
 
 
 def tara():
@@ -209,15 +266,15 @@ def tara():
                  and x["status"] == "TRADING"]
     with ThreadPoolExecutor(max_workers=PARALEL) as havuz:
         for bulunan in havuz.map(hesapla, semboller):
-            for s, yon, acilis, mum, durum, fiyat in bulunan:
+            for s, yon, acilis, mum, durum, fiyat, hacim_x, rsi_v in bulunan:
                 if (s, yon) in gonderilen and acilis - gonderilen[(s, yon)] < BEKLEME:
                     continue
-                baslik = "🚀 KIRILIM + PUMP AL" if yon == 1 else "🔻 KIRILIM + DUMP SAT"
-                isaret = "+" if yon == 1 else "-"
-                if telegram(f"{baslik} {s}\n15m mum: {isaret}%{mum:.1f}\n"
-                            f"{durum}\nFiyat: {fiyat}"):
-                    gonderilen[(s, yon)] = acilis
-                    kaydet(s, yon, acilis, fiyat)
+                # sinyalden sonra açılan ilk 1dk mumdan itibaren beklenir
+                bekleyen[(s, yon)] = {"bas": (int(time.time() // 60) + 1) * 60000,
+                                      "acilis": acilis, "mum": mum, "durum": durum,
+                                      "hacim_x": hacim_x, "rsi": rsi_v}
+                gonderilen[(s, yon)] = acilis
+    onay_kontrol()
     print(f"{len(semboller)} coin, {time.time() - basla:.0f} sn")
 
 
